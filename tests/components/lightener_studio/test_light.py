@@ -1369,13 +1369,9 @@ async def test_group_follows_a_scene_right_after_its_own_change(
         }
     )
     own = Context()
-    await hass.services.async_call(
-        LIGHT_DOMAIN,
-        SERVICE_TURN_ON,
-        {ATTR_ENTITY_ID: lightener.entity_id, "brightness": 30, ATTR_TRANSITION: 2},
-        blocking=True,
-        context=own,
-    )
+    # Called directly: the service drops the transition, as the test lights have none.
+    lightener.async_set_context(own)
+    await lightener.async_turn_on(brightness=30, transition=2)
     await hass.async_block_till_done()
 
     hass.states.async_set("light.test1", "on", {"brightness": 254}, context=own)
