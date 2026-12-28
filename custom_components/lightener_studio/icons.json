@@ -1,0 +1,10 @@
+{
+  "services": {
+    "start_dimming": {
+      "service": "mdi:brightness-6"
+    },
+    "stop_dimming": {
+      "service": "mdi:stop"
+    }
+  }
+}

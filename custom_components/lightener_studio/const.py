@@ -5,6 +5,15 @@ DOMAIN = "lightener_studio"
 TYPE_DIMMABLE = "dimmable"
 TYPE_ONOFF = "on_off"
 
+# Services for a button that is held to brighten or dim the room.
+SERVICE_START_DIMMING = "start_dimming"
+SERVICE_STOP_DIMMING = "stop_dimming"
+ATTR_DIRECTION = "direction"
+ATTR_DURATION = "duration"
+DIRECTION_UP = "up"
+DIRECTION_DOWN = "down"
+DEFAULT_DIMMING_SECONDS = 9
+
 # Default linear curve with a midpoint handle and the existing low-end anchor.
 DEFAULT_BRIGHTNESS = {"1": "1", "50": "50", "100": "100"}
 

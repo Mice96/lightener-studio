@@ -1,5 +1,6 @@
 """Tests for the light platform."""
 
+import asyncio
 import inspect
 from datetime import timedelta
 from unittest.mock import ANY, Mock, patch
@@ -14,9 +15,9 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.dt import utcnow
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.lightener_studio.const import TYPE_DIMMABLE, TYPE_ONOFF
+from custom_components.lightener_studio.const import DOMAIN, TYPE_DIMMABLE, TYPE_ONOFF
 from custom_components.lightener_studio.light import (
-    RECHECK_DELAY,
+    SETTLE_SECONDS,
     LightenerControlledLight,
     LightenerLight,
     async_setup_platform,
@@ -1296,11 +1297,7 @@ async def test_group_state_with_flat_zero_member_shows_closest_when_members_disa
 async def test_group_follows_a_scene_that_leaves_one_member_alone(
     hass: HomeAssistant, create_lightener
 ):
-    """A member the scene skipped must not keep the group at its old level.
-
-    ``light.test2`` still carries the context of the group's own turn_on. Only the
-    latest member update decides whether the group itself made the change.
-    """
+    """A member the scene skipped must not keep the group at its old level."""
 
     lightener: LightenerLight = await create_lightener(
         config={
@@ -1316,6 +1313,8 @@ async def test_group_follows_a_scene_that_leaves_one_member_alone(
     )
     await hass.async_block_till_done()
     assert lightener.brightness == 30
+    async_fire_time_changed(hass, utcnow() + timedelta(seconds=SETTLE_SECONDS + 1))
+    await hass.async_block_till_done()
 
     hass.states.async_set("light.test1", "on", {"brightness": 254})
     await hass.async_block_till_done()
@@ -1358,8 +1357,8 @@ async def test_group_follows_a_scene_right_after_its_own_change(
 ):
     """A scene within seconds of a slider move must not leave the old level behind.
 
-    Home Assistant still stamps the lights' updates with the group's own context
-    then, so the group holds its level at first and looks again a little later.
+    The lights may still report values from the way there, so the group holds its
+    level at first and looks again once they had time to arrive.
     """
 
     lightener: LightenerLight = await create_lightener(
@@ -1379,11 +1378,11 @@ async def test_group_follows_a_scene_right_after_its_own_change(
     assert lightener.brightness == 30
 
     # The transition counts as time the lights may still need.
-    async_fire_time_changed(hass, utcnow() + timedelta(seconds=RECHECK_DELAY + 1))
+    async_fire_time_changed(hass, utcnow() + timedelta(seconds=SETTLE_SECONDS + 1))
     await hass.async_block_till_done()
     assert lightener.brightness == 30
 
-    async_fire_time_changed(hass, utcnow() + timedelta(seconds=RECHECK_DELAY + 3))
+    async_fire_time_changed(hass, utcnow() + timedelta(seconds=SETTLE_SECONDS + 3))
     await hass.async_block_till_done()
     assert lightener.brightness == 153
     assert hass.states.get(lightener.entity_id).attributes["brightness"] == 153
@@ -1641,3 +1640,173 @@ async def test_turn_on_retries_a_light_whose_last_command_failed(
         await lightener.async_turn_on(brightness=100)
 
     assert "light.test1" in await _commanded_lights(lightener, brightness=204)
+
+
+async def test_turn_on_resends_everything_while_one_light_lags(
+    hass: HomeAssistant, create_lightener
+):
+    """Repeating a level reaches the lights that look fine, too."""
+    lightener: LightenerLight = await create_lightener(config=PLATEAU_AND_LINEAR)
+    await lightener.async_turn_on(brightness=204)
+    await hass.async_block_till_done()
+    hass.states.async_set("light.test2", "on", {"brightness": 100})
+
+    assert set(await _commanded_lights(lightener, brightness=204)) == {
+        "light.test1",
+        "light.test2",
+    }
+
+
+async def test_turn_on_never_skips_a_member_that_is_a_group(
+    hass: HomeAssistant, create_lightener
+):
+    """A group reports full brightness even when one of its lights is off."""
+    lightener: LightenerLight = await create_lightener(config=PLATEAU_AND_LINEAR)
+    await lightener.async_turn_on(brightness=204)
+    await hass.async_block_till_done()
+    hass.states.async_set(
+        "light.test1", "on", {"brightness": 255, ATTR_ENTITY_ID: ["light.a", "light.b"]}
+    )
+
+    assert set(await _commanded_lights(lightener, brightness=230)) == {
+        "light.test1",
+        "light.test2",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Holding a button to brighten or dim
+# ---------------------------------------------------------------------------
+
+# light.test1 is on from the bottom, light.test2 joins at 50%.
+EARLY_AND_LATE = {
+    "friendly_name": "Test",
+    "entities": {
+        "light.test1": {"1": "1", "50": "80", "100": "100"},
+        "light.test2": {"49": "0", "50": "1", "100": "100"},
+    },
+}
+
+
+async def _dim(hass: HomeAssistant, lightener: LightenerLight, service: str, **data):
+    await hass.services.async_call(
+        DOMAIN,
+        service,
+        {ATTR_ENTITY_ID: lightener.entity_id, **data},
+        blocking=True,
+    )
+
+
+async def test_hold_up_ends_at_the_top_of_every_curve(
+    hass: HomeAssistant, create_lightener
+):
+    """A hold from off brings in each light in its turn and ends at full."""
+    lightener: LightenerLight = await create_lightener(config=EARLY_AND_LATE)
+
+    await _dim(hass, lightener, "start_dimming", direction="up", duration=0.4)
+    await asyncio.sleep(0.1)
+    assert hass.states.get("light.test1").state == "on"
+    assert hass.states.get("light.test2").state == "off"
+
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get("light.test1").attributes["brightness"] == 255
+    assert hass.states.get("light.test2").attributes["brightness"] == 255
+    assert lightener.brightness == 255
+
+
+async def test_hold_down_ends_with_only_the_lowest_light(
+    hass: HomeAssistant, create_lightener
+):
+    """A hold all the way down never switches the room off."""
+    lightener: LightenerLight = await create_lightener(config=EARLY_AND_LATE)
+    await lightener.async_turn_on(brightness=255)
+    await hass.async_block_till_done()
+
+    await _dim(hass, lightener, "start_dimming", direction="down", duration=0.3)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get("light.test1").attributes["brightness"] == 3
+    assert hass.states.get("light.test2").state == "off"
+    assert lightener.brightness <= 3
+
+
+async def test_letting_go_puts_every_light_on_its_curve(
+    hass: HomeAssistant, create_lightener
+):
+    """The stop level comes from the time held and is the same for all lights."""
+    lightener: LightenerLight = await create_lightener(config=EARLY_AND_LATE)
+    await lightener.async_turn_on(brightness=140)
+    await hass.async_block_till_done()
+
+    await _dim(hass, lightener, "start_dimming", direction="up", duration=1)
+    await asyncio.sleep(0.2)
+    await _dim(hass, lightener, "stop_dimming")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    level = lightener.brightness
+    assert 175 <= level < 255
+    for entity in lightener._entities:
+        state = hass.states.get(entity.entity_id)
+        assert state.attributes["brightness"] == entity.levels[level]
+
+
+async def test_hold_up_never_dims_a_light_that_is_ahead(
+    hass: HomeAssistant, create_lightener
+):
+    """A light at full stays there while the others catch up."""
+    lightener: LightenerLight = await create_lightener(config=EARLY_AND_LATE)
+    hass.states.async_set("light.test1", "on", {"brightness": 255})
+    hass.states.async_set("light.test2", "off")
+    await hass.async_block_till_done()
+
+    with patch.object(ServiceRegistry, "async_call") as async_call_mock:
+        await lightener.async_start_dimming("up", 0.2)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert {call.args[2][ATTR_ENTITY_ID] for call in _calls(async_call_mock)} == {
+        "light.test2"
+    }
+
+
+async def test_a_new_brightness_ends_a_hold(hass: HomeAssistant, create_lightener):
+    """Using the slider during a hold wins, and no late fade follows."""
+    lightener: LightenerLight = await create_lightener(config=EARLY_AND_LATE)
+    await _dim(hass, lightener, "start_dimming", direction="up", duration=1)
+    await asyncio.sleep(0.1)
+
+    await lightener.async_turn_on(brightness=60)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await _dim(hass, lightener, "stop_dimming")
+
+    assert lightener._hold is None
+    assert lightener.brightness == 60
+    assert hass.states.get("light.test2").state == "off"
+
+
+async def test_dimming_a_dark_room_does_nothing(hass: HomeAssistant, create_lightener):
+    """Holding down with everything off must not switch a light on."""
+    lightener: LightenerLight = await create_lightener(config=EARLY_AND_LATE)
+
+    await _dim(hass, lightener, "start_dimming", direction="down")
+
+    assert lightener._hold is None
+    assert hass.states.get("light.test1").state == "off"
+
+
+async def test_one_failing_light_does_not_stop_a_hold(
+    hass: HomeAssistant, create_lightener
+):
+    """The other lights still reach the end."""
+    lightener: LightenerLight = await create_lightener(config=EARLY_AND_LATE)
+
+    with patch.object(
+        ServiceRegistry, "async_call", side_effect=HomeAssistantError("lost")
+    ) as async_call_mock:
+        await lightener.async_start_dimming("up", 0.2)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert {call.args[2][ATTR_ENTITY_ID] for call in _calls(async_call_mock)} == {
+        "light.test1",
+        "light.test2",
+    }
+    assert lightener._hold is None

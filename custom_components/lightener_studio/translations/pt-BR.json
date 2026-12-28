@@ -108,5 +108,33 @@
       "empty_selection": "Selecione pelo menos uma luz.",
       "invalid_brightness": "Entrada inv\u00e1lida \"{error_entry}\". Use o formato \"X:Y\" onde X \u00e9 1\u2013100 e Y \u00e9 0\u2013100, ex. \"40:100\""
     }
+  },
+  "services": {
+    "start_dimming": {
+      "name": "Iniciar ajuste",
+      "description": "Aumenta ou diminui o brilho do grupo seguindo suas curvas at\u00e9 ser parado. Para um bot\u00e3o mantido pressionado.",
+      "fields": {
+        "direction": {
+          "name": "Dire\u00e7\u00e3o",
+          "description": "Se o ambiente fica mais claro ou mais escuro."
+        },
+        "duration": {
+          "name": "Dura\u00e7\u00e3o",
+          "description": "Segundos do menor ao maior brilho do ambiente."
+        }
+      }
+    },
+    "stop_dimming": {
+      "name": "Parar ajuste",
+      "description": "Para no brilho atual do ambiente, com cada luz em sua curva."
+    }
+  },
+  "selector": {
+    "direction": {
+      "options": {
+        "up": "Mais claro",
+        "down": "Mais escuro"
+      }
+    }
   }
 }

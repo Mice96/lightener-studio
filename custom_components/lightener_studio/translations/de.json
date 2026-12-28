@@ -108,5 +108,33 @@
       "empty_selection": "Mindestens eine Lampe ausw\u00e4hlen.",
       "invalid_brightness": "Ung\u00fcltiger Eintrag \"{error_entry}\". Format \"X:Y\" verwenden, wobei X 1\u2013100 und Y 0\u2013100 ist, z.\u00a0B. \"40:100\""
     }
+  },
+  "services": {
+    "start_dimming": {
+      "name": "Dimmen starten",
+      "description": "Macht die Gruppe entlang ihrer Kurven heller oder dunkler, bis gestoppt wird. F\u00fcr eine gedr\u00fcckt gehaltene Taste.",
+      "fields": {
+        "direction": {
+          "name": "Richtung",
+          "description": "Ob der Raum heller oder dunkler wird."
+        },
+        "duration": {
+          "name": "Dauer",
+          "description": "Sekunden von der niedrigsten bis zur h\u00f6chsten Raumhelligkeit."
+        }
+      }
+    },
+    "stop_dimming": {
+      "name": "Dimmen stoppen",
+      "description": "Stoppt bei der aktuellen Raumhelligkeit, jedes Licht auf seiner Kurve."
+    }
+  },
+  "selector": {
+    "direction": {
+      "options": {
+        "up": "Heller",
+        "down": "Dunkler"
+      }
+    }
   }
 }

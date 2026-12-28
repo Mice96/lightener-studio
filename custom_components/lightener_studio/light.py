@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic
 from types import MappingProxyType
@@ -30,11 +30,14 @@ from homeassistant.const import (
     STATE_OFF,
     STATE_ON,
 )
-from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.config_validation import PLATFORM_SCHEMA
 from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import (
+    AddEntitiesCallback,
+    async_get_current_platform,
+)
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
@@ -49,7 +52,18 @@ from .brightness import (
     scale_ranged_value_to_int_range,
     translate_config_to_brightness,
 )
-from .const import DOMAIN, TYPE_ONOFF
+from .const import (
+    ATTR_DIRECTION,
+    ATTR_DURATION,
+    DEFAULT_DIMMING_SECONDS,
+    DIRECTION_DOWN,
+    DIRECTION_UP,
+    DOMAIN,
+    SERVICE_START_DIMMING,
+    SERVICE_STOP_DIMMING,
+    TYPE_ONOFF,
+)
+from .dimming import joining_level, landing_brightness, plan_fades
 from .observability import end_span, entity_ref, log_event, metric, start_span
 from .util import get_light_type
 
@@ -74,9 +88,16 @@ __all__ = [
 
 _LOGGER = logging.getLogger(__name__)
 
-# Home Assistant credits a light's changes to the last call for 5 seconds, so a scene
-# right after a slider move looks like the group's own work. Look again after that.
-RECHECK_DELAY = 6
+# After a change by the group itself, lights report old and in-between values for a
+# while. Keep the requested level this many seconds, plus any transition, then look.
+SETTLE_SECONDS = 6
+
+# While a button is held, send each fade a little before the previous one ends, so
+# the bulb never comes to a stop in between.
+FADE_OVERLAP_SECONDS = 0.25
+
+# Let go of the button: glide to the final value instead of snapping to it.
+LANDING_TRANSITION = 0.3
 
 # Lights round brightness when they report it back: 254 for 255 is common.
 REPORTED_BRIGHTNESS_TOLERANCE = 2
@@ -108,6 +129,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up entities for config entries."""
+    _async_register_services()
     unique_id = config_entry.entry_id
 
     entity = LightenerLight(hass, config_entry.data, unique_id)
@@ -124,6 +146,7 @@ async def async_setup_platform(
     discovery_info: DiscoveryInfoType | None = None,  # pylint: disable=unused-argument
 ) -> None:
     """Set up entities for configuration.yaml entries."""
+    _async_register_services()
 
     lights = []
 
@@ -134,6 +157,59 @@ async def async_setup_platform(
         lights.append(LightenerLight(hass, data))
 
     async_add_entities(lights)
+
+
+@dataclass
+class _Hold:
+    """A room on its way from ``start`` to ``goal`` while a button is held."""
+
+    start: int
+    goal: int
+    began_at: float
+    levels_per_second: float
+    began: dict[str, int | None]
+    context: Context | None
+    task: asyncio.Task[None] | None = None
+
+    @property
+    def up(self) -> bool:
+        """Return whether the room gets brighter."""
+        return self.goal > self.start
+
+    def level(self, now: float) -> int:
+        """Return the room level at a moment, from the time held.
+
+        Lights do not reliably report their brightness in the middle of a fade.
+        """
+        moved = round((now - self.began_at) * self.levels_per_second)
+        if self.up:
+            return max(1, min(self.goal, self.start + moved))
+        return max(self.goal, self.start - moved)
+
+    def seconds_until(self, level: int, now: float) -> float:
+        """Return how long until the room reaches a level."""
+        due = self.began_at + abs(level - self.start) / self.levels_per_second
+        return max(0.0, due - now)
+
+
+@callback
+def _async_register_services() -> None:
+    """Register the services for dimming while a button is held."""
+
+    platform = async_get_current_platform()
+    platform.async_register_entity_service(
+        SERVICE_START_DIMMING,
+        {
+            vol.Required(ATTR_DIRECTION): vol.In([DIRECTION_UP, DIRECTION_DOWN]),
+            vol.Optional(ATTR_DURATION, default=DEFAULT_DIMMING_SECONDS): vol.All(
+                vol.Coerce(float), vol.Range(min=0.1, max=60)
+            ),
+        },
+        "async_start_dimming",
+    )
+    platform.async_register_entity_service(
+        SERVICE_STOP_DIMMING, None, "async_stop_dimming"
+    )
 
 
 class LightenerLight(LightGroup):
@@ -182,11 +258,12 @@ class LightenerLight(LightGroup):
         self._entities = entities
         self._entities_by_id = {entity.entity_id: entity for entity in entities}
 
-        # While a slider is dragged, lights still answer earlier calls after a newer
-        # one started. Remember those too, so they do not look like outside changes.
-        self._own_context_ids: deque[str] = deque(maxlen=20)
-        self._recheck_delay: float = RECHECK_DELAY
-        self._cancel_recheck: CALLBACK_TYPE | None = None
+        # Runs while the lights may still be on their way after a change by the group.
+        self._cancel_settling: CALLBACK_TYPE | None = None
+
+        # The room level last asked for, and the hold that is running.
+        self._requested_brightness: int | None = None
+        self._hold: _Hold | None = None
 
         # The brightness last sent to each light, 0 for off.
         self._sent_brightness: dict[str, int] = {}
@@ -269,6 +346,8 @@ class LightenerLight(LightGroup):
             key: value for key, value in kwargs.items() if key in FORWARDED_ATTRIBUTES
         }
 
+        self._cancel_hold()
+
         # Retrieve the brightness being set to the Lightener
         brightness = kwargs.get(ATTR_BRIGHTNESS)
 
@@ -284,10 +363,7 @@ class LightenerLight(LightGroup):
         else:
             self._prefered_brightness = brightness
 
-        self._stop_recheck()
-        self._recheck_delay = RECHECK_DELAY + (kwargs.get(ATTR_TRANSITION) or 0)
-        if self._context:
-            self._own_context_ids.append(self._context.id)
+        self._start_settling(kwargs.get(ATTR_TRANSITION) or 0)
 
         operation_start = monotonic()
         root_span = start_span(
@@ -500,12 +576,19 @@ class LightenerLight(LightGroup):
         light still reports it. Comparing the report alone is not enough: during a
         drag, a newer command may be on its way while the report is still the old one.
 
-        Nothing is skipped when more than brightness is asked for, or when every light
-        is settled, so asking for the same brightness again still resends it.
+        Nothing is skipped when more than brightness is asked for, or when the same
+        room brightness is asked for again, which is how a missed command is repaired.
         """
 
+        repeated = kwargs.get(ATTR_BRIGHTNESS) == self._requested_brightness
+        self._requested_brightness = kwargs.get(ATTR_BRIGHTNESS)
+
         brightness = kwargs.get(ATTR_BRIGHTNESS)
-        if brightness is None or kwargs.keys() - {ATTR_BRIGHTNESS, ATTR_TRANSITION}:
+        if (
+            brightness is None
+            or repeated
+            or kwargs.keys() - {ATTR_BRIGHTNESS, ATTR_TRANSITION}
+        ):
             return set()
 
         settled = set()
@@ -516,6 +599,8 @@ class LightenerLight(LightGroup):
                 wanted is None
                 or state is None
                 or self._sent_brightness.get(entity.entity_id) != wanted
+                # A group can report full brightness while one of its lights is off.
+                or ATTR_ENTITY_ID in state.attributes
             ):
                 continue
             if wanted == 0:
@@ -531,7 +616,7 @@ class LightenerLight(LightGroup):
                 if matches:
                     settled.add(entity.entity_id)
 
-        return set() if len(settled) == len(self._entities) else settled
+        return settled
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off all lights controlled by this Lightener."""
@@ -546,6 +631,9 @@ class LightenerLight(LightGroup):
         self._is_frozen = True
 
         self._prefered_brightness = self._attr_brightness
+        self._cancel_hold()
+        self._stop_settling()
+        self._requested_brightness = None
         self._sent_brightness.clear()
 
         try:
@@ -593,14 +681,12 @@ class LightenerLight(LightGroup):
         was_off = not self.is_on
         current_brightness = self._attr_brightness
 
-        # Flag if the latest member update was caused by this Lightener calling turn_on.
-        # Only the latest counts: a member that a scene left alone still carries
-        # the context of an earlier turn_on.
-        is_lightener_change = False
-        latest_update = None
-
         # Let the Group integration make its magic, which includes recalculating the brightness.
         super().async_update_group_state()
+
+        if self._hold:
+            self._attr_brightness = self._hold.level(self.hass.loop.time())
+            return
 
         common_level: set = None
 
@@ -617,12 +703,6 @@ class LightenerLight(LightGroup):
                     entity = self._entities_by_id.get(state.entity_id)
                     if entity is None:
                         continue
-
-                    # Check if the entity state change is caused by this Lightener.
-                    # Always checked — independent of the levels early-exit below.
-                    if latest_update is None or state.last_updated >= latest_update:
-                        latest_update = state.last_updated
-                        is_lightener_change = state.context.id in self._own_context_ids
 
                     # Skip levels computation once we know there's no common level.
                     if common_levels is not None and not common_levels:
@@ -665,10 +745,9 @@ class LightenerLight(LightGroup):
         if common_level:
             # Use the common level if any was found.
             self._attr_brightness = common_level.pop()
-        elif is_lightener_change:
+        elif self.is_on and self._cancel_settling:
             # The lights may still be on their way, so keep the requested level for now.
             self._attr_brightness = self._prefered_brightness
-            self._start_recheck()
         elif self.is_on:
             # Something else changed the lights, such as a scene or a wall switch,
             # and no level matches them all. Show the closest one, not the old one.
@@ -682,56 +761,184 @@ class LightenerLight(LightGroup):
             self._attr_brightness,
         )
 
-    def _start_recheck(self) -> None:
-        """Look at the lights again once the group's own change must be done."""
+    def _start_settling(self, transition: float) -> None:
+        """Trust the requested level until the lights had time to get there."""
 
-        self._stop_recheck()
-        self._cancel_recheck = async_call_later(
+        self._stop_settling()
+        self._cancel_settling = async_call_later(
             self.hass,
-            self._recheck_delay,
-            HassJob(self._async_recheck, cancel_on_shutdown=True),
+            SETTLE_SECONDS + transition,
+            HassJob(self._async_settled, cancel_on_shutdown=True),
         )
 
-    def _stop_recheck(self) -> None:
+    def _stop_settling(self) -> None:
         """Drop a pending second look."""
 
-        if self._cancel_recheck:
-            self._cancel_recheck()
-            self._cancel_recheck = None
+        if self._cancel_settling:
+            self._cancel_settling()
+            self._cancel_settling = None
 
     @callback
-    def _async_recheck(self, _now: datetime) -> None:
+    def _async_settled(self, _now: datetime) -> None:
         """Take what the lights show now at face value."""
 
-        self._cancel_recheck = None
-        self._own_context_ids.clear()
+        self._cancel_settling = None
+        self.async_update_group_state()
+        self.async_write_ha_state()
+
+    async def async_start_dimming(
+        self, direction: str, duration: float = DEFAULT_DIMMING_SECONDS
+    ) -> None:
+        """Brighten or dim along the curves until told to stop.
+
+        ``duration`` is the time from the bottom to the top of the room brightness.
+        """
+
+        self._cancel_hold()
+        up = direction == DIRECTION_UP
+
+        began = {
+            entity.entity_id: entity.current_brightness for entity in self._entities
+        }
+        lit = any(began.values())
+        if not up and not lit:
+            return
+
+        start = (self._closest_brightness(self._attr_brightness) or 0) if lit else 0
+        lowest = min(
+            (joining_level(entity.points) for entity in self._entities), default=1
+        )
+        goal = 255 if up else min(lowest, start)
+
+        # Commands go out one light at a time from here, so forget what was sent last.
+        self._sent_brightness.clear()
+        self._requested_brightness = None
+        self._stop_settling()
+
+        hold = self._hold = _Hold(
+            start=start,
+            goal=goal,
+            began_at=self.hass.loop.time(),
+            levels_per_second=254 / duration,
+            began=began,
+            context=self._context,
+        )
+        hold.task = self.hass.async_create_background_task(
+            self._async_run_hold(hold), name="Lightener [dimming]"
+        )
+
+    async def async_stop_dimming(self) -> None:
+        """Stop where the room is now, with every light on its curve."""
+
+        if not (hold := self._hold):
+            return
+        level = hold.level(self.hass.loop.time())
+        self._cancel_hold()
+        self._finish_hold(level)
+
+        async with asyncio.TaskGroup() as group:
+            for entity in self._entities:
+                began = hold.began.get(entity.entity_id)
+                if began is None:
+                    continue
+                brightness = landing_brightness(
+                    entity.effective_levels, began, hold.start, level, hold.up
+                )
+                group.create_task(
+                    self._async_send_fade(
+                        entity, brightness, LANDING_TRANSITION, self._context
+                    )
+                )
+
+    async def _async_run_hold(self, hold: _Hold) -> None:
+        """Send every light its own fades until the end of the curves."""
+
+        async with asyncio.TaskGroup() as group:
+            for entity in self._entities:
+                began = hold.began.get(entity.entity_id)
+                if began is not None:
+                    group.create_task(self._async_fade_light(entity, began, hold))
+
+        await asyncio.sleep(hold.seconds_until(hold.goal, self.hass.loop.time()))
+        self._hold = None
+        self._finish_hold(hold.goal)
+
+    async def _async_fade_light(
+        self, entity: LightenerControlledLight, began: int, hold: _Hold
+    ) -> None:
+        """Send one light its fades, each just before the previous one ends."""
+
+        fades = plan_fades(
+            entity.points, entity.effective_levels, began, hold.start, hold.goal
+        )
+        first_at = fades[0].start if fades else None
+        for fade in fades:
+            wait = hold.seconds_until(fade.start, self.hass.loop.time())
+            if fade.start != fade.end and fade.start != first_at:
+                wait -= FADE_OVERLAP_SECONDS
+            await asyncio.sleep(max(0, wait))
+
+            transition = 0.0
+            if fade.start != fade.end:
+                left = hold.seconds_until(fade.end, self.hass.loop.time())
+                transition = round(max(0.1, left), 1)
+            await self._async_send_fade(
+                entity, fade.brightness, transition, hold.context
+            )
+
+    async def _async_send_fade(
+        self,
+        entity: LightenerControlledLight,
+        brightness: int,
+        transition: float,
+        context: Context | None,
+    ) -> None:
+        """Send one light a brightness, or off for 0. One failure stops no other light."""
+
+        data: dict[str, Any] = {ATTR_ENTITY_ID: entity.entity_id}
+        service = SERVICE_TURN_OFF
+        if brightness > 0:
+            service = SERVICE_TURN_ON
+            data[ATTR_BRIGHTNESS] = brightness
+            data[ATTR_TRANSITION] = transition
+        try:
+            await self.hass.services.async_call(
+                LIGHT_DOMAIN, service, data, blocking=True, context=context
+            )
+        except Exception:
+            _LOGGER.exception("lightener dimming call failure")
+
+    def _cancel_hold(self) -> None:
+        """Stop sending the fades of a hold."""
+
+        if hold := self._hold:
+            self._hold = None
+            if hold.task:
+                hold.task.cancel()
+
+    def _finish_hold(self, level: int) -> None:
+        """Show where a hold ended."""
+
+        self._attr_brightness = self._prefered_brightness = level
+        self._start_settling(0)
         self.async_update_group_state()
         self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self) -> None:
         """Clean up when the entity is removed."""
 
-        self._stop_recheck()
+        self._cancel_hold()
+        self._stop_settling()
         await super().async_will_remove_from_hass()
 
     def _closest_brightness(self, current: int | None) -> int | None:
         """Return the level closest to what the reachable members show now."""
 
-        members = []
-        for entity in self._entities:
-            state = self.hass.states.get(entity.entity_id)
-            if state is None:
-                continue
-            if state.state == STATE_OFF:
-                brightness = 0
-            elif state.state == STATE_ON:
-                brightness = state.attributes.get(ATTR_BRIGHTNESS, 255)
-            else:
-                # An unreachable light says nothing about the room.
-                continue
-            if brightness is None:
-                continue
-            members.append((entity.effective_levels, int(brightness)))
+        members = [
+            (entity.effective_levels, brightness)
+            for entity in self._entities
+            if (brightness := entity.current_brightness) is not None
+        ]
 
         return closest_lightener_level(members, current) if members else current
 
@@ -768,6 +975,8 @@ class LightenerControlledLight:
         # Get the brightness configuration and prepare it for processing,
         brightness_config = prepare_brightness_config(config.get("brightness", {}))
 
+        self.points = brightness_config
+
         # Create the brightness conversion maps (from lightener to entity and from entity to lightener).
         self.levels, self.to_lightener_levels, self.to_lightener_levels_on_off = (
             build_brightness_maps(tuple(brightness_config))
@@ -781,6 +990,21 @@ class LightenerControlledLight:
             return get_light_type(self.hass, self.entity_id)
         except HomeAssistantError:
             return None
+
+    @property
+    def current_brightness(self) -> int | None:
+        """What the light reports: 0 when off, None when it cannot be told."""
+
+        state = self.hass.states.get(self.entity_id)
+        if state is None:
+            return None
+        if state.state == STATE_OFF:
+            return 0
+        if state.state != STATE_ON:
+            # An unreachable light says nothing about the room.
+            return None
+        brightness = state.attributes.get(ATTR_BRIGHTNESS, 255)
+        return None if brightness is None else int(brightness)
 
     @property
     def effective_levels(self) -> dict[int, int]:

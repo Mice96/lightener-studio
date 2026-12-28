@@ -108,5 +108,33 @@
       "empty_selection": "Select at least one light.",
       "invalid_brightness": "Invalid entry \"{error_entry}\". Use the format \"X:Y\" where X is 1\u2013100 and Y is 0\u2013100, e.g. \"40:100\""
     }
+  },
+  "services": {
+    "start_dimming": {
+      "name": "Start dimming",
+      "description": "Brightens or dims the group along its curves until it is stopped, for a button that is held.",
+      "fields": {
+        "direction": {
+          "name": "Direction",
+          "description": "Whether the room gets brighter or dimmer."
+        },
+        "duration": {
+          "name": "Duration",
+          "description": "Seconds from the lowest to the highest room brightness."
+        }
+      }
+    },
+    "stop_dimming": {
+      "name": "Stop dimming",
+      "description": "Stops where the room is now, with every light on its curve."
+    }
+  },
+  "selector": {
+    "direction": {
+      "options": {
+        "up": "Brighter",
+        "down": "Dimmer"
+      }
+    }
   }
 }

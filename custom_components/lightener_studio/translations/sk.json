@@ -108,5 +108,33 @@
       "empty_selection": "Vyberte aspo\u0148 jedno svetlo.",
       "invalid_brightness": "Neplatn\u00fd z\u00e1znam \"{error_entry}\". Pou\u017eite form\u00e1t \"X:Y\" kde X je 1\u2013100 a Y je 0\u2013100, napr. \"40:100\""
     }
+  },
+  "services": {
+    "start_dimming": {
+      "name": "Spusti\u0165 stmievanie",
+      "description": "Zosvet\u013euje alebo stmieva skupinu pod\u013ea jej kriviek, k\u00fdm sa nezastav\u00ed. Pre podr\u017ean\u00e9 tla\u010didlo.",
+      "fields": {
+        "direction": {
+          "name": "Smer",
+          "description": "\u010ci sa miestnos\u0165 zosvetl\u00ed alebo stmav\u00ed."
+        },
+        "duration": {
+          "name": "Trvanie",
+          "description": "Sekundy od najni\u017e\u0161ieho po najvy\u0161\u0161\u00ed jas miestnosti."
+        }
+      }
+    },
+    "stop_dimming": {
+      "name": "Zastavi\u0165 stmievanie",
+      "description": "Zastav\u00ed na aktu\u00e1lnom jase miestnosti, ka\u017ed\u00e9 svetlo na svojej krivke."
+    }
+  },
+  "selector": {
+    "direction": {
+      "options": {
+        "up": "Jasnej\u0161ie",
+        "down": "Tmav\u0161ie"
+      }
+    }
   }
 }
