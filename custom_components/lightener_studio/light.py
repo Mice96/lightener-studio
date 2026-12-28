@@ -36,7 +36,7 @@ from homeassistant.helpers.config_validation import PLATFORM_SCHEMA
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import (
     AddEntitiesCallback,
-    async_get_current_platform,
+    current_platform,
 )
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
@@ -196,7 +196,8 @@ class _Hold:
 def _async_register_services() -> None:
     """Register the services for dimming while a button is held."""
 
-    platform = async_get_current_platform()
+    if (platform := current_platform.get()) is None:
+        return
     platform.async_register_entity_service(
         SERVICE_START_DIMMING,
         {
